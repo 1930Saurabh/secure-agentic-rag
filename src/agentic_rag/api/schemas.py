@@ -11,6 +11,7 @@ class AskRequest(BaseModel):
     """POST /ask request body."""
 
     question: str = Field(..., min_length=1, max_length=4000)
+    document_id: str | None = Field(default=None, min_length=1, max_length=64)
     provider: str | None = None
     mode: Literal["bm25", "dense", "hybrid"] = "hybrid"
     rerank: Literal["none", "llm", "cross-encoder"] | None = None
