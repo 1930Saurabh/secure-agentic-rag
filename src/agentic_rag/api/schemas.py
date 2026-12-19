@@ -80,9 +80,11 @@ class SearchResult(BaseModel):
     score: float
     chunk_id: str
     doc_id: str
+    filename: str | None = None
     section_id: str
     heading: str
     page_start: int
+    page_number: int
     text: str
 
 
