@@ -151,8 +151,6 @@ async def ingest_pdf(
     dense_index = faiss.read_index(str(faiss_path))
     if dense_index.ntotal != pq.read_table(id_map_path).num_rows:
         raise RuntimeError("Existing dense index and metadata row counts do not match.")
-    if dense_index.ntotal != pq.read_table(id_map_path).num_rows:
-        raise RuntimeError("Existing dense index and metadata row counts do not match.")
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     normalized = np.divide(vectors, norms, out=vectors.copy(), where=norms > 0)
     dense_index.add(normalized)
@@ -208,7 +206,7 @@ async def ingest_pdf(
     temp_uploads = uploaded_path.with_suffix(".upload.jsonl")
     with temp_uploads.open("w", encoding="utf-8") as handle:
         for item in existing_uploads + new_records:
-            handle.write(json.dumps(item.to_json(), ensure_ascii=False) + "\\n")
+            handle.write(json.dumps(item.to_json(), ensure_ascii=False) + "\n")
 
     # Publish extracted text and indexes; source PDF bytes are discarded.
     temp_uploads.replace(uploaded_path)
