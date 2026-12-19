@@ -86,6 +86,7 @@ def create_app(
     # Shared retriever (loaded once); serialize index mutations.
     _retriever: SupportsRetrieve | None = retriever
     upload_lock = asyncio.Lock()
+    temporary_documents: dict[str, Any] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
@@ -156,73 +157,37 @@ def create_app(
 
     @app.post("/upload", tags=["ingestion"])
     @limiter.limit("5/minute")
-    async def upload_pdf(
-        request: Request,
-        token: Annotated[str, Depends(require_auth)],
-    ) -> dict[str, object]:
-        """Ingest a PDF from raw request bytes; original bytes are never stored."""
-        nonlocal _retriever
-        if _retriever is None:
-            raise HTTPException(status_code=503, detail="Retriever not initialized")
-
-        content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > 25 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="PDF exceeds the 25 MB upload limit.")
-
+    async def upload_pdf(request: Request, token: Annotated[str, Depends(require_auth)]) -> dict[str, object]:
+        """Build a session-scoped PDF retriever; nothing is persisted to disk."""
+        length = request.headers.get("content-length")
+        if length and int(length) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="PDF exceeds the 5 MB upload limit.")
         filename = Path(request.headers.get("x-filename", "upload.pdf")).name
         if not filename.lower().endswith(".pdf"):
             raise HTTPException(status_code=415, detail="Only PDF files are supported.")
+        from agentic_rag.ingest.temporary_pdf import build_temporary_pdf
+        try:
+            document_id, temp_retriever, pages = await build_temporary_pdf(
+                await request.body(), filename,
+                embedder=get_embedding_provider(settings.embedding.provider, settings),
+                embedding_model=settings.embedding.model,
+                target_tokens=settings.chunking.target_tokens,
+                overlap_tokens=settings.chunking.overlap_tokens,
+            )
+            temporary_documents[document_id] = {"retriever": temp_retriever, "filename": filename, "pages": pages, "chunks": len(temp_retriever.records)}
+            return {"status": "success", "document_id": document_id, "filename": filename, "pages": pages, "chunks_added": len(temp_retriever.records), "storage": "memory_only"}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Temporary PDF processing failed")
+            raise HTTPException(status_code=500, detail="PDF processing failed; inspect API logs.") from exc
 
-        from agentic_rag.ingest.pdf_upload import PDFIngestionError, ingest_pdf
-
-        async with upload_lock:
-            old_retriever = _retriever
-            old_bm25 = getattr(old_retriever, "_bm25", None)
-            if old_bm25 is not None:
-                old_bm25.close()
-            try:
-                result = await ingest_pdf(
-                    await request.body(),
-                    filename,
-                    data_dir=settings.data_dir,
-                    embedder=get_embedding_provider(settings.embedding.provider, settings),
-                    embedding_model=settings.embedding.model,
-                    target_tokens=settings.chunking.target_tokens,
-                    overlap_tokens=settings.chunking.overlap_tokens,
-                )
-                _retriever = Retriever.load(
-                    settings.data_dir / "index",
-                    get_embedding_provider(settings.embedding.provider, settings),
-                    rrf_k=settings.retrieval.rrf_k,
-                    candidate_pool=settings.retrieval.candidate_pool,
-                )
-                app.state.retriever = _retriever
-                return {"status": "success", **result}
-            except PDFIngestionError as exc:
-                _retriever = Retriever.load(
-                    settings.data_dir / "index",
-                    get_embedding_provider(settings.embedding.provider, settings),
-                    rrf_k=settings.retrieval.rrf_k,
-                    candidate_pool=settings.retrieval.candidate_pool,
-                )
-                app.state.retriever = _retriever
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-            except Exception as exc:
-                logger.exception("PDF ingestion failed")
-                try:
-                    _retriever = Retriever.load(
-                        settings.data_dir / "index",
-                        get_embedding_provider(settings.embedding.provider, settings),
-                        rrf_k=settings.retrieval.rrf_k,
-                        candidate_pool=settings.retrieval.candidate_pool,
-                    )
-                    app.state.retriever = _retriever
-                except Exception:
-                    _retriever = None
-                raise HTTPException(
-                    status_code=500,
-                    detail="PDF ingestion failed; inspect API logs.",
-                ) from exc
+    @app.delete("/upload/{document_id}", tags=["ingestion"])
+    async def remove_temporary_pdf(document_id: str, token: Annotated[str, Depends(require_auth)]) -> dict[str, str]:
+        """Remove an active temporary PDF and release its in-memory reference."""
+        if temporary_documents.pop(document_id, None) is None:
+            raise HTTPException(status_code=404, detail="Temporary document not found or already removed.")
+        return {"status": "removed", "document_id": document_id}
 
     # response_model=None: the return union (JSON model | SSE stream) is not a
     # response-model FastAPI can infer; the JSON shape is still AskResponse.
@@ -245,6 +210,13 @@ def create_app(
         """
         if _retriever is None:
             raise HTTPException(status_code=503, detail="Retriever not initialized")
+
+        active_retriever = _retriever
+        if body.document_id:
+            document = temporary_documents.get(body.document_id)
+            if document is None:
+                raise HTTPException(status_code=404, detail="Temporary PDF is no longer active. Upload it again.")
+            active_retriever = document["retriever"]
 
         if body.pipeline == "agentic" and body.stream:
             raise HTTPException(
@@ -280,9 +252,9 @@ def create_app(
 
         pipeline: RAGPipeline | AgenticPipeline
         if body.pipeline == "agentic":
-            pipeline = AgenticPipeline(_retriever, reranker, llm, settings)
+            pipeline = AgenticPipeline(active_retriever, reranker, llm, settings)
         else:
-            pipeline = RAGPipeline(_retriever, reranker, llm, settings)
+            pipeline = RAGPipeline(active_retriever, reranker, llm, settings)
 
         guarded = GuardedPipeline(
             pipeline,
