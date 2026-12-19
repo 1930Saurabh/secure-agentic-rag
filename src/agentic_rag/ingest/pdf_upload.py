@@ -122,7 +122,10 @@ async def ingest_pdf(
     all_records = base_records + existing_uploads + new_records
 
     # Embed only the newly uploaded chunks; existing vectors remain untouched.
-    texts = [doc_prefix(embedding_model) + item.heading + "\n" + item.text for item in new_records]
+    texts = [
+        doc_prefix(embedding_model) + item.heading + "\n" + item.text
+        for item in new_records
+    ]
     embedded = await embedder.embed_batch(texts, model=embedding_model)
     vectors = np.asarray(embedded.vectors, dtype=np.float32)
     if vectors.ndim != 2 or len(vectors) != len(new_records):
@@ -133,6 +136,8 @@ async def ingest_pdf(
         raise RuntimeError("Dense index is missing. Build the base index before uploading PDFs.")
     with manifest_path.open(encoding="utf-8") as handle:
         manifest_data = json.load(handle)
+    if manifest_data["count"] != len(base_records) + len(existing_uploads):
+        raise RuntimeError("Existing corpus chunks and dense index are out of sync.")
     if manifest_data["model"] != embedding_model:
         raise RuntimeError(
             "Configured embedding model differs from the existing index. Rebuild the base index first."
