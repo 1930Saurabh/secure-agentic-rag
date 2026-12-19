@@ -79,6 +79,33 @@ class TemporaryPDFRetriever:
                 for rank, (chunk, score, sources) in enumerate(ranked, 1)]
 
 
+def _extract_page_heading(page: fitz.Page, page_number: int) -> str:
+    """Find a likely page heading from font emphasis; fall back to a page label."""
+    lines: list[tuple[str, float, bool]] = []
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            spans = [span for span in line.get("spans", []) if span.get("text", "").strip()]
+            line_text = " ".join(span["text"].strip() for span in spans).strip()
+            if not line_text:
+                continue
+            font_size = max((float(span.get("size", 0)) for span in spans), default=0.0)
+            is_bold = any(bool(int(span.get("flags", 0)) & 16) for span in spans)
+            lines.append((line_text, font_size, is_bold))
+
+    if not lines:
+        return f"Page {page_number}"
+
+    sizes = sorted(size for _, size, _ in lines if size > 0)
+    median_size = sizes[len(sizes) // 2] if sizes else 0.0
+    for line_text, font_size, is_bold in lines:
+        if is_bold or (median_size and font_size >= median_size * 1.2):
+            return line_text[:120]
+
+    return f"Page {page_number}"
+
+
 async def build_temporary_pdf(pdf_bytes: bytes, filename: str, *, embedder: EmbeddingProvider,
                               embedding_model: str, target_tokens: int,
                               overlap_tokens: int) -> tuple[str, TemporaryPDFRetriever, int]:
@@ -98,15 +125,24 @@ async def build_temporary_pdf(pdf_bytes: bytes, filename: str, *, embedder: Embe
         if document.page_count > MAX_PDF_PAGES:
             raise ValueError("PDF exceeds the 500-page limit.")
         sections = []
+        page_count = document.page_count
         for page_number, page in enumerate(document, start=1):
             text = page.get_text("text").strip()
-            if text:
-                sections.append(Section(
-                    section_id="untitled", section_path=f"{filename} > Page {page_number}",
-                    heading=f"{filename} — Page {page_number}", page_start=page_number - 1,
-                    page_end=page_number - 1, text=text,
-                ))
-        page_count = len(sections)
+            if not text:
+                continue
+
+            heading = _extract_page_heading(page, page_number)
+            section_id = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-")[:48]
+            if not section_id:
+                section_id = f"page-{page_number}"
+            sections.append(Section(
+                section_id=section_id,
+                section_path=f"{filename} > {heading}",
+                heading=heading,
+                page_start=page_number - 1,
+                page_end=page_number - 1,
+                text=text,
+            ))
     finally:
         document.close()
 
