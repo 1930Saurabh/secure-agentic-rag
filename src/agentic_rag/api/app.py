@@ -286,21 +286,33 @@ def create_app(
         token: Annotated[str, Depends(require_auth)],
         mode: Annotated[str, Query(pattern="^(bm25|dense|hybrid)$")] = "hybrid",
         top_k: Annotated[int, Query(ge=1, le=50)] = 10,
+        document_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     ) -> list[SearchResult]:
-        """Search the indexed corpus; returns ranked chunks (no LLM involved)."""
+        """Search the active temporary PDF when document_id is supplied; otherwise search the indexed corpus."""
         if _retriever is None:
             raise HTTPException(status_code=503, detail="Retriever not initialized")
 
-        results = await _retriever.retrieve(q, mode=RetrievalMode(mode), top_k=top_k)
+        active_retriever = _retriever
+        filename: str | None = None
+        if document_id:
+            document = temporary_documents.get(document_id)
+            if document is None:
+                raise HTTPException(status_code=404, detail="Temporary PDF is no longer active. Upload it again.")
+            active_retriever = document["retriever"]
+            filename = document["filename"]
+
+        results = await active_retriever.retrieve(q, mode=RetrievalMode(mode), top_k=top_k)
         return [
             SearchResult(
                 rank=r.rank,
                 score=r.score,
                 chunk_id=r.chunk.chunk_id,
                 doc_id=r.chunk.doc_id,
+                filename=filename,
                 section_id=r.chunk.section_id,
                 heading=r.chunk.heading,
                 page_start=r.chunk.page_start,
+                page_number=r.chunk.page_start + 1,
                 text=r.chunk.text[:300],
             )
             for r in results
