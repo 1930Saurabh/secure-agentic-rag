@@ -21,7 +21,7 @@ from agentic_rag.ingest.extract import Section
 from agentic_rag.providers.base import EmbeddingProvider
 from agentic_rag.retrieval.base import ChunkRecord, load_chunks
 from agentic_rag.retrieval.bm25 import BM25Index
-from agentic_rag.retrieval.dense import DenseIndex, DenseManifest
+from agentic_rag.retrieval.dense import DenseManifest
 from agentic_rag.retrieval.embed import doc_prefix
 
 
@@ -144,6 +144,8 @@ async def ingest_pdf(
     faiss_path = index_dir / "faiss.bin"
     id_map_path = index_dir / "id_map.parquet"
     dense_index = faiss.read_index(str(faiss_path))
+    if dense_index.ntotal != pq.read_table(id_map_path).num_rows:
+        raise RuntimeError("Existing dense index and metadata row counts do not match.")
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     normalized = np.divide(vectors, norms, out=vectors.copy(), where=norms > 0)
     dense_index.add(normalized)
@@ -200,7 +202,13 @@ async def ingest_pdf(
         handle.write("\n")
 
     temp_bm25 = bm25_path.with_suffix(".upload.db")
-    # Replace only after all replacement artifacts have been prepared.
+    temp_uploads = uploaded_path.with_suffix(".upload.jsonl")
+    with temp_uploads.open("w", encoding="utf-8") as handle:
+        for item in existing_uploads + new_records:
+            handle.write(json.dumps(item.to_json(), ensure_ascii=False) + "\\n")
+
+    # Publish extracted text and indexes; source PDF bytes are discarded.
+    temp_uploads.replace(uploaded_path)
     temp_bm25.replace(bm25_path)
     temp_faiss.replace(faiss_path)
     temp_map.replace(id_map_path)
