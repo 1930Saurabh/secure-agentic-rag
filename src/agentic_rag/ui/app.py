@@ -52,7 +52,9 @@ if st.button("Upload and index PDF", disabled=uploaded_pdf is None):
                     f"{upload_result['chunks_added']} chunks across "
                     f"{upload_result['pages']} text pages."
                 )
-                st.caption("The original PDF was not saved. Extracted text and index data are retained.")
+                st.caption(
+                    "The original PDF was not saved. Extracted text and index data are retained."
+                )
             except httpx.HTTPStatusError as exc:
                 try:
                     detail = exc.response.json().get("detail", exc.response.text)
