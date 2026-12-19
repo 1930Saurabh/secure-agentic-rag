@@ -25,15 +25,19 @@ st.caption("Ask questions. Retrieve knowledge. Inspect security.")
 
 st.subheader("Upload a PDF")
 uploaded_pdf = st.file_uploader(
-    "Choose a text-based PDF (max 25 MB, 500 pages)",
+    "Choose a text-based PDF (max 5 MB, 500 pages)",
     type=["pdf"],
     accept_multiple_files=False,
+    max_upload_size=5,
 )
-if st.button("Upload and index PDF", disabled=uploaded_pdf is None):
+if st.button("Upload and use PDF temporarily", disabled=uploaded_pdf is None):
     if not API_TOKEN:
         st.error("API token missing. Configure AGENTIC_RAG_API__TOKEN in .env.")
     else:
-        with st.spinner("Extracting, chunking and indexing PDF..."):
+        if uploaded_pdf.size > 5 * 1024 * 1024:
+            st.error("PDF exceeds the 5 MB upload limit.")
+            st.stop()
+        with st.spinner("Extracting, chunking and preparing temporary retrieval..."):
             try:
                 upload_response = httpx.post(
                     f"{API_URL}/upload",
@@ -47,14 +51,24 @@ if st.button("Upload and index PDF", disabled=uploaded_pdf is None):
                 )
                 upload_response.raise_for_status()
                 upload_result = upload_response.json()
+                previous_document_id = st.session_state.get("active_document_id")
+                if previous_document_id:
+                    try:
+                        httpx.delete(
+                            f"{API_URL}/upload/{previous_document_id}",
+                            headers={"Authorization": f"Bearer {API_TOKEN}"},
+                            timeout=10,
+                        )
+                    except httpx.HTTPError:
+                        pass
+                st.session_state.active_document_id = upload_result["document_id"]
+                st.session_state.active_document_name = upload_result["filename"]
+                st.session_state.messages = []
                 st.success(
-                    f"Indexed {upload_result['filename']}: "
-                    f"{upload_result['chunks_added']} chunks across "
-                    f"{upload_result['pages']} text pages."
+                    f"Ready: {upload_result['filename']} · "
+                    f"{upload_result['chunks_added']} chunks · {upload_result['pages']} text pages."
                 )
-                st.caption(
-                    "The original PDF was not saved. Extracted text and index data are retained."
-                )
+                st.caption("PDF text and embeddings are held in API memory only. Nothing is added to the permanent knowledge index.")
             except httpx.HTTPStatusError as exc:
                 try:
                     detail = exc.response.json().get("detail", exc.response.text)
@@ -63,6 +77,24 @@ if st.button("Upload and index PDF", disabled=uploaded_pdf is None):
                 st.error(f"PDF upload failed: {detail}")
             except httpx.HTTPError as exc:
                 st.error(f"Could not reach the API: {exc}")
+
+if st.session_state.get("active_document_id"):
+    st.info(f"Active temporary PDF: {st.session_state.get('active_document_name', 'Uploaded document')}")
+    if st.button("Remove active PDF"):
+        try:
+            removal = httpx.delete(
+                f"{API_URL}/upload/{st.session_state.active_document_id}",
+                headers={"Authorization": f"Bearer {API_TOKEN}"},
+                timeout=10,
+            )
+            removal.raise_for_status()
+            st.session_state.pop("active_document_id", None)
+            st.session_state.pop("active_document_name", None)
+            st.session_state.messages = []
+            st.success("Temporary PDF removed from API memory.")
+            st.rerun()
+        except httpx.HTTPError as exc:
+            st.error(f"Could not remove temporary PDF: {exc}")
 
 st.divider()
 
@@ -134,6 +166,7 @@ if question:
                 headers={"Authorization": f"Bearer {API_TOKEN}"},
                 json={
                     "question": question,
+                    "document_id": st.session_state.get("active_document_id"),
                     "provider": provider,
                     "pipeline": pipeline,
                     "mode": retrieval_mode,
