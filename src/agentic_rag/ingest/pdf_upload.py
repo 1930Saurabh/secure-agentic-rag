@@ -146,6 +146,8 @@ async def ingest_pdf(
     dense_index = faiss.read_index(str(faiss_path))
     if dense_index.ntotal != pq.read_table(id_map_path).num_rows:
         raise RuntimeError("Existing dense index and metadata row counts do not match.")
+    if dense_index.ntotal != pq.read_table(id_map_path).num_rows:
+        raise RuntimeError("Existing dense index and metadata row counts do not match.")
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     normalized = np.divide(vectors, norms, out=vectors.copy(), where=norms > 0)
     dense_index.add(normalized)
@@ -174,11 +176,7 @@ async def ingest_pdf(
         ).hexdigest(),
     )
 
-    # Persist extracted chunks (never the source PDF), then rebuild sparse index.
-    with uploaded_path.open("a", encoding="utf-8") as handle:
-        for item in new_records:
-            handle.write(json.dumps(item.to_json(), ensure_ascii=False) + "\n")
-
+    # Build replacement artifacts before publishing any new corpus state.
     bm25_path = index_dir / "bm25.db"
     replacement_bm25 = BM25Index.build(all_records, bm25_path.with_suffix(".upload.db"))
     replacement_bm25.close()
