@@ -1,0 +1,126 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentic-rag"
+version = "0.1.0"
+description = "Provider-agnostic agentic RAG reference system with hybrid retrieval, guardrails, and published evals"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Eric Uehling" }]
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "typer>=0.12",
+    "pydantic>=2.7",
+    "pydantic-settings[yaml]>=2.3",
+    "httpx>=0.27",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "slowapi>=0.1.9",
+    "anthropic[bedrock]>=0.40",
+    "openai>=2.45.0",
+    "google-genai>=2.11.0",
+    "langgraph>=1.2.9",
+    "tenacity>=9.0",
+    "python-dotenv>=1.0",
+    "tiktoken>=0.8",
+    "faiss-cpu>=1.9",
+    "numpy>=1.26",
+    "pyarrow>=17",
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
+    "streamlit>=1.68.0",
+    "pymupdf>=2.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.15.21",
+    "mypy>=2.2.0",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "respx>=0.21",
+    "types-pyyaml",
+]
+rerank-local = [
+    "sentence-transformers>=3.0",
+]
+guardrails-ner = [
+    "spacy>=3.7",
+]
+
+[project.scripts]
+agentic-rag = "agentic_rag.cli:app"
+
+[project.urls]
+Repository = "https://github.com/uehlingeric/agentic-rag"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentic_rag"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["SIM117"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = [
+    "src/agentic_rag/agent",
+    "src/agentic_rag/api",
+    "src/agentic_rag/guardrails",
+    "src/agentic_rag/providers",
+    "src/agentic_rag/retrieval",
+    "src/agentic_rag/evals",
+    "src/agentic_rag/rerank",
+    "src/agentic_rag/pipeline",
+    "src/agentic_rag/prompts",
+    "src/agentic_rag/observability",
+    "src/agentic_rag/config.py",
+]
+
+[[tool.mypy.overrides]]
+module = [
+    "fitz",
+    "fitz.*",
+    "faiss",
+    "faiss.*",
+    "pyarrow",
+    "pyarrow.*",
+    "sentence_transformers",
+    "sentence_transformers.*",
+    "spacy",
+    "spacy.*",
+    "slowapi",
+    "slowapi.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-m 'not live' --strict-markers"
+markers = [
+    "live: tests that call real provider APIs (require keys/services; excluded by default)",
+]
+
+[tool.coverage.run]
+source = ["src/agentic_rag"]

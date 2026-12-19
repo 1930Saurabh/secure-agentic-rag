@@ -1,0 +1,36 @@
+# Python packaging
+*.egg-info/
+.eggs/
+wheels/
+build/
+
+# IDE and editor
+.vscode/
+.idea/
+
+# Logs and temporary files
+*.log
+*.tmp
+request.json
+response.json
+response_headers.txt
+
+# Generated evaluation results
+evals/results/
+
+# Python build artifacts
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Generated data and local runtime state
+data/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+
+.env
+.env.*
+!.env.example

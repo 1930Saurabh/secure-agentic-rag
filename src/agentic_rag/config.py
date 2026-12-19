@@ -1,0 +1,234 @@
+"""Application settings: code defaults < config.yaml < environment variables.
+
+API keys are never part of this config — vendor SDKs read them from standard
+environment variables (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``,
+``GOOGLE_API_KEY``, ``GROQ_API_KEY``). A local ``.env`` is loaded into the
+process environment for convenience; it is gitignored.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from dotenv import load_dotenv
+from pydantic import BaseModel
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    YamlConfigSettingsSource,
+)
+
+
+class AnthropicSettings(BaseModel):
+    """``backend``: api | bedrock. Bedrock model IDs differ from API ones
+    (e.g. ``us.anthropic.claude-...``), so ``bedrock_model`` must be set when
+    ``backend`` is ``bedrock``. Auth uses the standard AWS credential chain."""
+
+    model: str = "claude-sonnet-5"
+    backend: str = "api"
+    bedrock_model: str | None = None
+    aws_region: str = "us-east-1"
+
+
+class OpenAISettings(BaseModel):
+    model: str = "gpt-5.4"
+
+
+class GroqSettings(BaseModel):
+    model: str = "openai/gpt-oss-20b"
+
+
+class GoogleSettings(BaseModel):
+    """``backend``: api | vertex. Vertex authenticates via Application Default
+    Credentials; ``vertex_project`` falls back to the ADC project when unset.
+    Current Gemini models are served from the ``global`` endpoint, not regional
+    ones (gemini-3.5-flash 404s in us-central1)."""
+
+    model: str = "gemini-3.5-flash"
+    backend: str = "api"
+    vertex_project: str | None = None
+    vertex_location: str = "global"
+
+
+class OllamaSettings(BaseModel):
+    model: str = "llama3.1:8b"
+    host: str = "http://localhost:11434"
+
+
+class EmbeddingSettings(BaseModel):
+    provider: str = "ollama"
+    model: str = "nomic-embed-text"
+
+
+class ChunkingSettings(BaseModel):
+    target_tokens: int = 512
+    overlap_tokens: int = 64
+
+
+class RetrievalSettings(BaseModel):
+    """``candidate_pool`` is the per-mode depth fed into RRF before the final cut."""
+
+    top_k: int = 10
+    candidate_pool: int = 50
+    rrf_k: int = 60
+
+
+class RerankSettings(BaseModel):
+    """``mode``: none | llm | cross-encoder. ``model`` overrides the backend default."""
+
+    mode: str = "none"
+    candidate_pool: int = 30
+    top_k: int = 8
+    model: str | None = None
+
+
+class SynthesisSettings(BaseModel):
+    max_context_tokens: int = 6000
+    max_answer_tokens: int = 2048
+
+
+class AgentSettings(BaseModel):
+    """Agentic loop bounds (ADR-007). ``max_revisions`` caps critic-triggered
+    rewrites before the answer is finalized with a caveat; ``max_sub_queries``
+    caps planner decomposition. Prompt version pins mirror ``JudgeSettings`` so
+    benchmark rows stay attributable to exact prompt text."""
+
+    max_revisions: int = 2
+    max_sub_queries: int = 4
+    planner_prompt_version: int | None = None
+    critic_prompt_version: int | None = None
+    synthesis_prompt_version: int | None = None
+    planner_max_tokens: int = 512
+    critic_max_tokens: int = 1024
+
+
+class GuardrailsSettings(BaseModel):
+    """Input/output guardrails and audit logging (ADR-008).
+
+    ``policy_file`` optionally overrides the built-in conservative policy
+    (see ``guardrails.yaml`` at the repo root for the reference copy);
+    ``ner`` enables the spaCy NER layer (requires the [guardrails-ner]
+    extra plus ``python -m spacy download en_core_web_sm``). ``log_raw_query``
+    writes the raw query into audit records — off by default, the record
+    carries only a SHA-256; see docs/audit-log.md for the tradeoff.
+    ``audit_dir`` defaults to ``{data_dir}/audit``.
+    """
+
+    enabled: bool = True
+    ner: bool = False
+    policy_file: Path | None = None
+    audit_enabled: bool = True
+    audit_dir: Path | None = None
+    log_raw_query: bool = False
+
+
+class JudgeSettings(BaseModel):
+    """LLM-as-judge scoring (ADR-006). An answer is scored by the first entry in
+    ``providers`` that differs from the provider that generated it, so headline
+    numbers never come from a self-judging model."""
+
+    providers: list[str] = ["anthropic", "google"]
+    prompt_version: int | None = None
+    max_tokens: int = 768
+    max_parse_retries: int = 2
+
+
+class RetrySettings(BaseModel):
+    max_attempts: int = 5
+    initial_backoff_s: float = 1.0
+    max_backoff_s: float = 30.0
+
+
+class ObservabilitySettings(BaseModel):
+    """OpenTelemetry tracing configuration.
+
+    Instrumentation is always compiled in; spans are no-ops until setup_tracing()
+    installs a real TracerProvider. ``exporter`` determines the backend: "console"
+    emits to stderr (debugging); "otlp" exports to an OTLP/HTTP endpoint (Jaeger
+    integration via ``otlp_endpoint``). ``sample_ratio`` controls head sampling
+    via ParentBased(TraceIdRatioBased); ``service_name`` tags all traces.
+    """
+
+    enabled: bool = False
+    exporter: str = "console"
+    otlp_endpoint: str = "http://localhost:4318"
+    sample_ratio: float = 1.0
+    service_name: str = "agentic-rag"
+
+
+class MetricsSettings(BaseModel):
+    """Per-request metrics recording to SQLite ledger.
+
+    One SQLite row per request (CLI/API) or eval LLM interaction; aggregation
+    happens at query time via ``agentic-rag stats``. The ledger lives under
+    ``data_dir`` by default, is append-only, and uses WAL + busy_timeout for
+    safe concurrent writes from multiple API workers (no in-process state lost
+    on crash).
+    """
+
+    enabled: bool = True
+    db_path: Path | None = None
+
+
+class ApiSettings(BaseModel):
+    """FastAPI service configuration.
+
+    Static bearer token (no user accounts — reference system). Serve refuses
+    to start when token is unset. Rate limiting is per-token via slowapi.
+    Set via AGENTIC_RAG_API__TOKEN environment variable.
+    """
+
+    token: str | None = None
+    rate_limit: str = "60/minute"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="AGENTIC_RAG_",
+        env_nested_delimiter="__",
+        yaml_file="config.yaml",
+        extra="ignore",
+    )
+
+    provider: str = "ollama"
+    anthropic: AnthropicSettings = AnthropicSettings()
+    openai: OpenAISettings = OpenAISettings()
+    google: GoogleSettings = GoogleSettings()
+    groq: GroqSettings = GroqSettings()
+    ollama: OllamaSettings = OllamaSettings()
+    embedding: EmbeddingSettings = EmbeddingSettings()
+    chunking: ChunkingSettings = ChunkingSettings()
+    retrieval: RetrievalSettings = RetrievalSettings()
+    rerank: RerankSettings = RerankSettings()
+    synthesis: SynthesisSettings = SynthesisSettings()
+    agent: AgentSettings = AgentSettings()
+    guardrails: GuardrailsSettings = GuardrailsSettings()
+    judge: JudgeSettings = JudgeSettings()
+    retry: RetrySettings = RetrySettings()
+    observability: ObservabilitySettings = ObservabilitySettings()
+    metrics: MetricsSettings = MetricsSettings()
+    api: ApiSettings = ApiSettings()
+    data_dir: Path = Path("data")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            init_settings,
+            env_settings,
+            YamlConfigSettingsSource(settings_cls),
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    load_dotenv()
+    return Settings()
