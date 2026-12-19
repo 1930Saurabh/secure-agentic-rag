@@ -9,8 +9,8 @@ working.
 import asyncio
 import json
 import logging
-from pathlib import Path
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -219,7 +219,10 @@ def create_app(
                     app.state.retriever = _retriever
                 except Exception:
                     _retriever = None
-                raise HTTPException(status_code=500, detail="PDF ingestion failed; inspect API logs.") from exc
+                raise HTTPException(
+                    status_code=500,
+                    detail="PDF ingestion failed; inspect API logs.",
+                ) from exc
 
     # response_model=None: the return union (JSON model | SSE stream) is not a
     # response-model FastAPI can infer; the JSON shape is still AskResponse.
