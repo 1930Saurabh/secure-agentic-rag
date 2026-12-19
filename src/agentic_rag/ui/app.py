@@ -147,7 +147,24 @@ for message in st.session_state.messages:
                 for citation in message["citations"]:
                     st.write(f"Chunk: {citation['chunk_id']} | Page: {citation['page_start']}")
 
-question = st.chat_input("Ask a question about the indexed knowledge base...")
+if not st.session_state.messages:
+    st.subheader("What would you like to explore?")
+    suggestions = [
+        ("📘 Understand a concept", "Explain the key concepts covered in the active document."),
+        ("🔍 Security controls", "Explain the security controls discussed in the active document."),
+        ("🛡️ Security recommendations", "What security recommendations are discussed in the active document?"),
+        ("📝 Summarize knowledge", "Summarize the active document."),
+    ]
+    suggestion_cols = st.columns(2)
+    for index, (label, prompt) in enumerate(suggestions):
+        with suggestion_cols[index % 2]:
+            if st.button(label, key=f"explore_{index}", use_container_width=True):
+                st.session_state.pending_question = prompt
+                st.rerun()
+
+question = st.chat_input("Ask your question...")
+if st.session_state.get("pending_question"):
+    question = st.session_state.pop("pending_question")
 
 if question:
     if not API_TOKEN:
