@@ -1010,3 +1010,4 @@ elif st.session_state.page == "Technical Analysis":
         ("LLM providers", "Groq, OpenAI, Anthropic, Google and Ollama"),
         ("Validation", "Pydantic"),
         ("Metrics", "SQLite request ledger"),
+    ]
