@@ -23,6 +23,47 @@ st.set_page_config(
 st.title("🛡️ Secure Agentic RAG")
 st.caption("Ask questions. Retrieve knowledge. Inspect security.")
 
+st.subheader("Upload a PDF")
+uploaded_pdf = st.file_uploader(
+    "Choose a text-based PDF (max 25 MB, 500 pages)",
+    type=["pdf"],
+    accept_multiple_files=False,
+)
+if st.button("Upload and index PDF", disabled=uploaded_pdf is None):
+    if not API_TOKEN:
+        st.error("API token missing. Configure AGENTIC_RAG_API__TOKEN in .env.")
+    else:
+        with st.spinner("Extracting, chunking and indexing PDF..."):
+            try:
+                upload_response = httpx.post(
+                    f"{API_URL}/upload",
+                    content=uploaded_pdf.getvalue(),
+                    headers={
+                        "Authorization": f"Bearer {API_TOKEN}",
+                        "Content-Type": "application/pdf",
+                        "X-Filename": uploaded_pdf.name,
+                    },
+                    timeout=300,
+                )
+                upload_response.raise_for_status()
+                upload_result = upload_response.json()
+                st.success(
+                    f"Indexed {upload_result['filename']}: "
+                    f"{upload_result['chunks_added']} chunks across "
+                    f"{upload_result['pages']} text pages."
+                )
+                st.caption("The original PDF was not saved. Extracted text and index data are retained.")
+            except httpx.HTTPStatusError as exc:
+                try:
+                    detail = exc.response.json().get("detail", exc.response.text)
+                except ValueError:
+                    detail = exc.response.text
+                st.error(f"PDF upload failed: {detail}")
+            except httpx.HTTPError as exc:
+                st.error(f"Could not reach the API: {exc}")
+
+st.divider()
+
 with st.sidebar:
     st.header("Configuration")
 
@@ -72,7 +113,7 @@ for message in st.session_state.messages:
                 for citation in message["citations"]:
                     st.write(f"Chunk: {citation['chunk_id']} | Page: {citation['page_start']}")
 
-question = st.chat_input("Ask a question about the indexed NIST knowledge base...")
+question = st.chat_input("Ask a question about the indexed knowledge base...")
 
 if question:
     if not API_TOKEN:
