@@ -480,26 +480,45 @@ st.divider()
 # SHARED COMPONENTS
 # =========================================================
 
-def render_citations(citations: list[dict]):
-    if not citations:
-        st.caption("No citations returned.")
+def render_retrieved_sources(sources: list[dict], citations: list[dict] | None = None):
+    """Show every chunk sent to the answer model, not only cited chunks."""
+    if not sources:
+        st.caption("No retrieved context was returned by the API.")
         return
 
-    for citation in citations:
-        st.markdown(
-            f"""
-            **{citation.get('doc_id', 'Document')}**
+    cited_ids = {
+        item.get("chunk_id")
+        for item in (citations or [])
+        if item.get("chunk_id")
+    }
+    st.caption(
+        f"{len(sources)} context chunks · "
+        f"{len(cited_ids)} cited in the answer"
+    )
 
-            Chunk: `{citation.get('chunk_id', 'N/A')}`
+    for source in sources:
+        chunk_id = source.get("chunk_id", "N/A")
+        is_cited = chunk_id in cited_ids
+        heading = source.get("heading") or source.get("section_id") or "Retrieved chunk"
+        page = source.get("page_start")
+        page_label = page + 1 if isinstance(page, int) else "N/A"
+        score = source.get("score")
+        score_label = f"{score:.4f}" if isinstance(score, (int, float)) else "N/A"
 
-            File: {citation.get('filename') or citation.get('doc_id', 'Document')}
+        with st.container(border=True):
+            title_col, status_col = st.columns([5, 1])
+            with title_col:
+                st.markdown(f"**{heading}**")
+            with status_col:
+                st.caption("Cited" if is_cited else "Retrieved")
 
-            Section: {citation.get('heading') or citation.get('section_id', 'N/A')}
-
-            Page: {citation.get('page_number', (citation.get('page_start', -1) + 1) if isinstance(citation.get('page_start'), int) else 'N/A')}
-            """
-        )
-        st.divider()
+            st.caption(
+                f"Source: {source.get('doc_id', 'Document')} · "
+                f"Section: {source.get('section_id') or 'N/A'} · "
+                f"Page: {page_label} · Score: {score_label}"
+            )
+            st.caption(f"Chunk: {chunk_id}")
+            st.write(source.get("text", ""))
 
 
 def render_security(guardrails: dict):
@@ -628,7 +647,7 @@ def render_chat_history():
                     )
 
                 with st.expander("📚 Retrieved Sources"):
-                    render_citations(message.get("citations", []))
+                    render_retrieved_sources(result.get("retrieved_sources", []), message.get("citations", []))
 
                 with st.expander("🔐 Security Inspection"):
                     render_security(result.get("guardrails") or {})
@@ -718,7 +737,7 @@ if st.session_state.page == "Chat":
                     )
 
                 with st.expander("📚 Retrieved Sources"):
-                    render_citations(result.get("citations", []))
+                    render_retrieved_sources(result.get("retrieved_sources", []), result.get("citations", []))
 
                 with st.expander("🔐 Security Inspection"):
                     render_security(result.get("guardrails") or {})
