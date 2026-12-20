@@ -32,6 +32,7 @@ from agentic_rag.api.schemas import (
     AskRequest,
     AskResponse,
     CitationOut,
+    RetrievedSourceOut,
     GuardrailScanOut,
     GuardrailsOut,
     HealthResponse,
@@ -393,6 +394,20 @@ def _guarded_result_to_response(
         for c in answer.citations
     ]
 
+    retrieved_sources = [
+        RetrievedSourceOut(
+            rank=rank,
+            chunk_id=item.chunk.chunk_id,
+            doc_id=item.chunk.doc_id,
+            section_id=item.chunk.section_id,
+            heading=item.chunk.heading,
+            page_start=item.chunk.page_start,
+            text=item.chunk.text,
+            score=item.score,
+        )
+        for rank, item in enumerate(answer.context, start=1)
+    ]
+
     # The requested pipeline, not agent presence: a blocked input on an
     # agentic request returns no agent metadata but is still agentic.
     pipeline = body.pipeline
@@ -448,6 +463,7 @@ def _guarded_result_to_response(
         refusal=answer.refusal,
         refusal_reason=answer.refusal_reason,
         citations=citations,
+        retrieved_sources=retrieved_sources,
         invalid_citations=list(answer.invalid_citations),
         usage=UsageOut(
             input_tokens=answer.usage.input_tokens,
