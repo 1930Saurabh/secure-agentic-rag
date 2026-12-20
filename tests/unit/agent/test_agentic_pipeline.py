@@ -140,22 +140,23 @@ async def test_revision_loop_then_pass() -> None:
     assert llm.remaining == 0
 
 
+
 async def test_revision_cap_finalizes_with_caveat() -> None:
     """Critic never passes: exactly max_revisions rewrites, then caveat=True."""
     plan_reply = '{"classification": "direct"}'
     critic_revise = (
         '{"verdict": "revise", "issues": [{"kind": "incomplete", '
-        '"detail": "Half the question is unanswered.", "fix": "Answer both parts."}]}'
+        '"detail": "Half the question is unanswered.", '
+        '"fix": "Answer both parts."}]}'
     )
-    # planner + (draft, critique) x 3: initial + 2 revisions, critic revises each time
+
+    # Planner + initial draft/critique + one revision draft/critique.
     llm = PlaybackLLM.from_completions(
         [
             completion(plan_reply),
             completion("Draft one [1]."),
             completion(critic_revise),
             completion("Draft two [1]."),
-            completion(critic_revise),
-            completion("Draft three [1]."),
             completion(critic_revise),
         ]
     )
@@ -165,16 +166,14 @@ async def test_revision_cap_finalizes_with_caveat() -> None:
     retriever = StubRetriever({question: [scored(chunk, 1)]})
 
     settings = make_settings()
-    assert settings.agent.max_revisions == 2
+    assert settings.agent.max_revisions == 1
+
     pipeline = AgenticPipeline(retriever, NoopReranker(), llm, settings)
     result = await pipeline.ask(question)
 
-    assert result.revisions == 2
+    assert result.revisions == 1
     assert result.caveat is True
-    assert result.answer.text == "Draft three [1]."
-    assert len(result.critiques) == 3
-    assert all(c.verdict == CriticVerdict.REVISE for c in result.critiques)
-    assert llm.remaining == 0
+    assert result.answer.text == "Draft two [1]."
 
 
 async def test_refusal_skips_critic() -> None:

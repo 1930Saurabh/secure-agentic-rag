@@ -648,7 +648,7 @@ class TestGroqProvider:
                         "id": "chatcmpl-groq-1",
                         "object": "chat.completion",
                         "created": 123456,
-                        "model": "openai/gpt-oss-20b",
+                        "model": "openai/gpt-oss-120b",
                         "choices": [
                             {
                                 "index": 0,
@@ -671,7 +671,7 @@ class TestGroqProvider:
             completion = await provider.complete([Message(role=Role.USER, content="Hello")])
 
             assert completion.text == "Hello from Groq!"
-            assert completion.model == "openai/gpt-oss-20b"
+            assert completion.model == "openai/gpt-oss-120b"
             assert completion.usage.input_tokens == 10
             assert completion.usage.output_tokens == 5
 
@@ -689,7 +689,7 @@ class TestGroqProvider:
         provider = GroqProvider(settings_no_retry)
 
         assert provider.name == "groq"
-        assert provider._default_model() == "openai/gpt-oss-20b"
+        assert provider._default_model() == "openai/gpt-oss-120b"
 
     @pytest.mark.asyncio
     async def test_stream_success(self, settings_no_retry: Settings) -> None:
@@ -700,7 +700,7 @@ class TestGroqProvider:
                 "id": "chatcmpl-groq-1",
                 "object": "chat.completion.chunk",
                 "created": 123456,
-                "model": "openai/gpt-oss-20b",
+                "model": "openai/gpt-oss-120b",
                 "choices": [
                     {
                         "index": 0,
@@ -713,7 +713,7 @@ class TestGroqProvider:
                 "id": "chatcmpl-groq-1",
                 "object": "chat.completion.chunk",
                 "created": 123456,
-                "model": "openai/gpt-oss-20b",
+                "model": "openai/gpt-oss-120b",
                 "choices": [
                     {
                         "index": 0,
@@ -726,7 +726,7 @@ class TestGroqProvider:
                 "id": "chatcmpl-groq-1",
                 "object": "chat.completion.chunk",
                 "created": 123456,
-                "model": "openai/gpt-oss-20b",
+                "model": "openai/gpt-oss-120b",
                 "choices": [
                     {
                         "index": 0,
@@ -739,7 +739,7 @@ class TestGroqProvider:
                 "id": "chatcmpl-groq-1",
                 "object": "chat.completion.chunk",
                 "created": 123456,
-                "model": "openai/gpt-oss-20b",
+                "model": "openai/gpt-oss-120b",
                 "choices": [],
                 "usage": {
                     "prompt_tokens": 10,
@@ -775,7 +775,7 @@ class TestGroqProvider:
             assert deltas == ["Hello", " Groq"]
             assert completion is not None
             assert completion.text == "Hello Groq"
-            assert completion.model == "openai/gpt-oss-20b"
+            assert completion.model == "openai/gpt-oss-120b"
             assert completion.usage.input_tokens == 10
             assert completion.usage.output_tokens == 5
             assert completion.stop_reason == "stop"

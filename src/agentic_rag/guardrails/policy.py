@@ -1,15 +1,5 @@
-"""Policy configuration: load guardrails from YAML or defaults (ADR-008).
 
-Policy-as-config: conservative federal posture is built into the code as
-defaults; guardrails.yaml overrides them. This decouples policy evolution
-from deployment mechanics and keeps tests hermetic (no filesystem reads
-required). YAML is a deployment concern, not a test concern.
-
-Flow per scanned text: detection (regex/NER/injection) → policy decision
-(block/redact/flag) → audit or refusal. The policy file is the contract
-between development and operations: deployments can tighten or loosen it
-without code changes.
-"""
+"""Policy configuration: load guardrails from YAML or defaults (ADR-008)."""
 
 from __future__ import annotations
 
@@ -65,9 +55,18 @@ class InjectionPolicy(BaseModel):
     retrieved: Action = Action.FLAG
 
 
+class SecretPolicy(BaseModel):
+    """Secret handling across input, retrieved content, and model output."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input: Action = Action.REDACT
+    retrieved: Action = Action.REDACT
+    output: Action = Action.BLOCK
+
+
 class RefusalTemplates(BaseModel):
-    """Template strings for refusal messages, using {entities}/{categories}
-    str.format placeholders."""
+    """Template strings for refusal messages."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -75,53 +74,50 @@ class RefusalTemplates(BaseModel):
         "This request was blocked by the input guardrail: it appears to "
         "contain {entities}. Remove the sensitive value(s) and ask again."
     )
+
     input_injection: str = (
         "This request was blocked by the input guardrail: it matches "
         "prompt-injection patterns ({categories})."
     )
+
     output_pii: str = (
-        "The generated answer was withheld by the output guardrail: it contained {entities}."
+        "The generated answer was withheld by the output guardrail: "
+        "it contained {entities}."
+    )
+
+    output_secret: str = (
+        "The generated answer was withheld by the output guardrail "
+        "because it contained a potentially sensitive credential."
     )
 
 
 class GuardrailPolicy(BaseModel):
-    """Complete guardrail policy: PII, injection, and refusal templates."""
+    """Complete guardrail policy."""
 
     model_config = ConfigDict(extra="forbid")
 
     version: int = 1
     pii: PIIPolicy = PIIPolicy()
     injection: InjectionPolicy = InjectionPolicy()
+    secrets: SecretPolicy = SecretPolicy()
     templates: RefusalTemplates = RefusalTemplates()
 
 
 def default_policy() -> GuardrailPolicy:
-    """Built-in conservative guardrail policy (federal posture)."""
+    """Built-in conservative guardrail policy."""
     return GuardrailPolicy()
 
 
 def load_policy(path: Path | None) -> GuardrailPolicy:
-    """Load policy from YAML file or return built-in defaults.
+    """Load policy from YAML or return built-in defaults."""
 
-    Args:
-        path: Path to guardrails.yaml. None → default_policy().
-
-    Returns:
-        Parsed and validated GuardrailPolicy.
-
-    Raises:
-        FileNotFoundError: If path is given but file does not exist.
-        yaml.YAMLError: If YAML is malformed.
-        pydantic.ValidationError: If policy violates schema (including
-            unknown keys via extra="forbid").
-    """
     if path is None:
         return default_policy()
 
     if not path.exists():
         raise FileNotFoundError(f"Policy file not found: {path}")
 
-    with path.open("r") as f:
+    with path.open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
 
     return GuardrailPolicy.model_validate(raw)
@@ -134,34 +130,19 @@ def apply_policy(
     *,
     direction: str,
 ) -> Verdict:
-    """Apply policy to detections and redact text if needed.
+    """Apply policy actions to detected PII, injection, and secrets.
 
-    Direction determines which action a detection maps to:
-    - "input": user query (before pipeline)
-    - "output": model answer (after critic)
-    - "retrieved": corpus text (trusted NIST, detection is for audit)
+    Directions:
+        input: User-provided query.
+        retrieved: Retrieved corpus content.
+        output: Generated model answer.
 
-    Block wins: if any detection maps to BLOCK, the entire verdict is
-    blocked=True, text unchanged. Otherwise, redact those with REDACT
-    action and return the rewritten text.
-
-    For PII detections: direction="input"|"output" consult policy.pii;
-    direction="retrieved" always uses FLAG (corpus is public).
-
-    For injection detections: direction="input" uses policy.injection.input;
-    direction="retrieved" uses policy.injection.retrieved; direction="output"
-    always uses FLAG (injection in our own output is audit-only).
-
-    Args:
-        policy: The active GuardrailPolicy.
-        text: The scanned text.
-        detections: All detections from PII/injection scanners.
-        direction: One of "input", "output", "retrieved".
-
-    Returns:
-        Verdict with applied detections, blocked flag, and possibly
-        redacted text.
+    BLOCK takes precedence over REDACT and FLAG.
     """
+
+    if direction not in {"input", "retrieved", "output"}:
+        raise ValueError(f"Unsupported policy direction: {direction}")
+
     applied: list[AppliedDetection] = []
     blocked = False
 
@@ -169,36 +150,57 @@ def apply_policy(
         action: Action | None = None
 
         if detection.detector in ("regex", "ner"):
-            # PII detection
             entity = PIIEntity(detection.entity)
+
             if direction == "retrieved":
-                # Corpus is public; always flag
                 action = Action.FLAG
             elif direction == "input":
                 action = policy.pii.input.get(entity)
             elif direction == "output":
                 action = policy.pii.output.get(entity)
+
         elif detection.detector == "injection":
-            # Injection detection
             if direction == "input":
                 action = policy.injection.input
             elif direction == "retrieved":
                 action = policy.injection.retrieved
-            elif direction == "output":
+            else:
                 action = Action.FLAG
 
+        elif detection.detector == "secret":
+            if direction == "input":
+                action = policy.secrets.input
+            elif direction == "retrieved":
+                action = policy.secrets.retrieved
+            elif direction == "output":
+                action = policy.secrets.output
+
         if action is None:
-            # Unknown detector or direction; skip
             continue
 
-        applied.append(AppliedDetection(detection=detection, action=action))
+        applied.append(
+            AppliedDetection(
+                detection=detection,
+                action=action,
+            )
+        )
+
         if action == Action.BLOCK:
             blocked = True
 
-    # Redact non-blocked detections
     redacted_text = text
+
     if not blocked:
-        redact_detections = [d.detection for d in applied if d.action == Action.REDACT]
+        redact_detections = [
+            item.detection
+            for item in applied
+            if item.action == Action.REDACT
+        ]
+
         redacted_text = redact(text, redact_detections)
 
-    return Verdict(applied=tuple(applied), blocked=blocked, text=redacted_text)
+    return Verdict(
+        applied=tuple(applied),
+        blocked=blocked,
+        text=redacted_text,
+    )

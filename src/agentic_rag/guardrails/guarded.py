@@ -20,10 +20,8 @@ The GuardedPipeline wraps either a RAGPipeline (vanilla) or AgenticPipeline
    detections, usage, latency, refusal reason, and answer hash. When audit is
    disabled, audit_path is None and no files are written.
 
-Streaming limitation: deltas are passed through unscanned (they've already been
-generated). Output redaction/blocking applies only to the final Answer, so if
-the output verdict acts (redact or block), a stderr notice is printed to warn
-that streamed content differs from stored content.
+Streaming: inner deltas are buffered and never exposed directly. The complete
+answer is scanned first; only the guardrail-processed answer is emitted.
 
 Design: eval/benchmarking paths construct pipelines directly and bypass this
 wrapper (via --no-guardrails CLI flag), ensuring benchmarks measure the
@@ -50,6 +48,7 @@ from agentic_rag.guardrails.injection import InjectionScanner
 from agentic_rag.guardrails.pii import PIIScanner
 from agentic_rag.guardrails.policy import apply_policy, load_policy
 from agentic_rag.guardrails.refusal import render_refusal
+from agentic_rag.guardrails.secrets import SecretScanner
 from agentic_rag.observability import set_usage_attributes, tracer
 from agentic_rag.observability.metrics import RequestMetric, metrics_store_for
 from agentic_rag.pipeline.base import Answer, CitedChunk, StageTiming
@@ -150,30 +149,18 @@ class GuardedPipeline:
         self.policy = load_policy(settings.guardrails.policy_file)
         self.pii = PIIScanner(ner=settings.guardrails.ner)
         self.injection = InjectionScanner()
+        self.secrets = SecretScanner()
 
         audit_dir = settings.guardrails.audit_dir or settings.data_dir / "audit"
         self.audit_writer = AuditWriter(audit_dir) if settings.guardrails.audit_enabled else None
         self.metrics = metrics_store_for(settings)
 
+
     async def ask(
         self, question: str, *, mode: RetrievalMode = RetrievalMode.HYBRID
     ) -> GuardedResult:
-        """Answer a question with input/output guardrails and audit logging.
+        """Answer a question with input, retrieved-content, and output guardrails."""
 
-        Flow:
-        1. INPUT: Scan question for PII/injection; block or redact per policy.
-        2. PIPELINE: Run inner.ask() on (possibly redacted) question.
-        3. RETRIEVED: Scan each context chunk for injection (audit-only).
-        4. OUTPUT: Scan answer text for PII; block or redact per policy.
-        5. AUDIT: Write one record capturing all verdicts and audit data.
-
-        Args:
-            question: The user's question (original, pre-scan).
-            mode: Retrieval mode (BM25, dense, or hybrid).
-
-        Returns:
-            GuardedResult with final answer, verdicts, and audit path.
-        """
         request_id = uuid.uuid4().hex
         ts = datetime.now(UTC).isoformat()
         query_sha256 = sha256_hex(question)
@@ -184,38 +171,48 @@ class GuardedPipeline:
             root_span.set_attribute("rag.provider", self.provider)
             root_span.set_attribute("rag.model", self.model)
             root_span.set_attribute(
-                "rag.pipeline", "agentic" if isinstance(self.inner, AgenticPipeline) else "vanilla"
+                "rag.pipeline",
+                "agentic" if isinstance(self.inner, AgenticPipeline) else "vanilla",
             )
             root_span.set_attribute("rag.mode", mode.value)
             root_span.set_attribute("rag.rerank", self.inner.settings.rerank.mode)
 
             t_in_start = time.perf_counter()
 
-            # INPUT: Scan original question
+            # INPUT: Scan PII, injection, and secrets.
             with tracer().start_as_current_span("guardrails.input") as input_span:
-                input_detections = self.pii.scan(question) + self.injection.scan(question)
+                input_detections = (
+                    self.pii.scan(question)
+                    + self.injection.scan(question)
+                    + self.secrets.scan(question)
+                )
+
                 input_verdict = apply_policy(
                     self.policy, question, input_detections, direction="input"
                 )
 
                 input_redactions = sum(
-                    1 for a in input_verdict.applied if a.action.value == "redact"
+                    1 for item in input_verdict.applied
+                    if item.action.value == "redact"
                 )
+
                 input_span.set_attribute("guardrails.detections", len(input_detections))
                 input_span.set_attribute("guardrails.blocked", input_verdict.blocked)
                 input_span.set_attribute("guardrails.redactions", input_redactions)
 
             elapsed_in = time.perf_counter() - t_in_start
 
-            # If input blocked, refuse immediately
+            # If input blocked, refuse immediately.
             if input_verdict.blocked:
                 reason = RefusalReason.INPUT_PII
-                for det in input_verdict.applied:
-                    if det.detection.detector == "injection":
+
+                for item in input_verdict.applied:
+                    if item.detection.detector == "injection":
                         reason = RefusalReason.INPUT_INJECTION
                         break
 
                 text = render_refusal(self.policy, reason, input_verdict.applied)
+
                 answer = Answer(
                     text=text,
                     citations=[],
@@ -227,7 +224,6 @@ class GuardedPipeline:
                     refusal_reason=reason.value,
                 )
 
-                # Write audit without answer/output
                 audit_record = AuditRecord(
                     request_id=request_id,
                     ts=ts,
@@ -235,7 +231,9 @@ class GuardedPipeline:
                     raw_query=raw_query,
                     provider=self.provider,
                     model=self.model,
-                    pipeline="agentic" if isinstance(self.inner, AgenticPipeline) else "vanilla",
+                    pipeline=(
+                        "agentic" if isinstance(self.inner, AgenticPipeline) else "vanilla"
+                    ),
                     mode=mode.value,
                     rerank=self.inner.settings.rerank.mode,
                     guardrails_enabled=True,
@@ -253,9 +251,12 @@ class GuardedPipeline:
                     refusal_reason=reason.value,
                     answer_sha256=None,
                 )
-                audit_path = self.audit_writer.write(audit_record) if self.audit_writer else None
 
-                # Record metrics (don't let failures break requests)
+                audit_path = (
+                    self.audit_writer.write(audit_record)
+                    if self.audit_writer else None
+                )
+
                 if self.metrics is not None:
                     try:
                         metric = RequestMetric(
@@ -264,9 +265,11 @@ class GuardedPipeline:
                             source=self.source,
                             provider=self.provider,
                             model=self.model,
-                            pipeline="agentic"
-                            if isinstance(self.inner, AgenticPipeline)
-                            else "vanilla",
+                            pipeline=(
+                                "agentic"
+                                if isinstance(self.inner, AgenticPipeline)
+                                else "vanilla"
+                            ),
                             mode=mode.value,
                             rerank=self.inner.settings.rerank.mode,
                             input_tokens=0,
@@ -279,10 +282,7 @@ class GuardedPipeline:
                         )
                         self.metrics.record(metric)
                     except Exception as exc:
-                        print(
-                            f"metrics record failed: {exc}",
-                            file=sys.stderr,
-                        )
+                        print(f"metrics record failed: {exc}", file=sys.stderr)
 
                 root_span.set_attribute("rag.refusal", True)
                 root_span.set_attribute("rag.refusal_reason", reason.value)
@@ -298,10 +298,9 @@ class GuardedPipeline:
                     audit_path=audit_path,
                 )
 
-            # PIPELINE: Run inner on (possibly redacted) question
+            # PIPELINE: Run inner pipeline on the redacted input.
             result = await self.inner.ask(input_verdict.text, mode=mode)
 
-            # Unwrap agent result if present
             if isinstance(result, AgentAnswer):
                 answer = result.answer
                 agent_meta = result
@@ -309,49 +308,72 @@ class GuardedPipeline:
                 answer = result
                 agent_meta = None
 
-            # RETRIEVED: Scan each context chunk for injection (audit-only)
+            # RETRIEVED: Inspect retrieved content for injection and secrets.
+            # This is post-generation inspection, not pre-generation sanitization.
             retrieved_flagged_chunk_ids: list[str] = []
+
             for scored in answer.context:
-                injection_dets = self.injection.scan(scored.chunk.text)
-                if injection_dets:
-                    _ = apply_policy(
-                        self.policy, scored.chunk.text, injection_dets, direction="retrieved"
+                chunk_text = scored.chunk.text
+
+                retrieved_detections = (
+                    self.injection.scan(chunk_text)
+                    + self.secrets.scan(chunk_text)
+                )
+
+                if retrieved_detections:
+                    apply_policy(
+                        self.policy,
+                        chunk_text,
+                        retrieved_detections,
+                        direction="retrieved",
                     )
                     retrieved_flagged_chunk_ids.append(scored.chunk.chunk_id)
 
-            # OUTPUT: Scan answer text for PII
+            # OUTPUT: Scan generated answer for PII and secrets.
             t_out_start = time.perf_counter()
+
             with tracer().start_as_current_span("guardrails.output") as output_span:
-                output_detections = self.pii.scan(answer.text)
+                output_detections = (
+                    self.pii.scan(answer.text)
+                    + self.secrets.scan(answer.text)
+                )
+
                 output_verdict = apply_policy(
-                    self.policy, answer.text, output_detections, direction="output"
+                    self.policy,
+                    answer.text,
+                    output_detections,
+                    direction="output",
                 )
+
                 output_redactions = sum(
-                    1 for a in output_verdict.applied if a.action.value == "redact"
+                    1 for item in output_verdict.applied
+                    if item.action.value == "redact"
                 )
+
                 output_span.set_attribute("guardrails.detections", len(output_detections))
                 output_span.set_attribute("guardrails.blocked", output_verdict.blocked)
                 output_span.set_attribute("guardrails.redactions", output_redactions)
 
             elapsed_out = time.perf_counter() - t_out_start
 
-            # Determine final answer after output policy
+            # Determine final answer after output policy.
             if output_verdict.blocked:
-                # Output blocked: replace with refusal
                 final_text = render_refusal(
-                    self.policy, RefusalReason.OUTPUT_PII, output_verdict.applied
+                    self.policy,
+                    RefusalReason.OUTPUT_PII,
+                    output_verdict.applied,
                 )
                 refusal = True
                 refusal_reason: str | None = RefusalReason.OUTPUT_PII.value
                 final_citations: list[CitedChunk] = []
             else:
-                # Output not blocked: use redacted text
                 final_text = output_verdict.text
                 refusal = answer.refusal
-                refusal_reason = RefusalReason.OUT_OF_CORPUS.value if answer.refusal else None
+                refusal_reason = (
+                    RefusalReason.OUT_OF_CORPUS.value if answer.refusal else None
+                )
                 final_citations = answer.citations
 
-            # Build final answer
             final_answer = dataclasses.replace(
                 answer,
                 text=final_text,
@@ -365,21 +387,22 @@ class GuardedPipeline:
                 ],
             )
 
-            # Update agent wrapper if present
             if agent_meta is not None:
                 agent_out = dataclasses.replace(agent_meta, answer=final_answer)
             else:
                 agent_out = None
 
-            # AUDIT: Write record
+            # AUDIT.
             answer_sha256 = (
                 sha256_hex(final_answer.text)
                 if final_answer.text and not input_verdict.blocked
                 else None
             )
 
-            latency_timings: dict[str, float] = {t.stage: t.seconds for t in final_answer.timings}
-            latency_timings["total"] = sum(t.seconds for t in final_answer.timings)
+            latency_timings: dict[str, float] = {
+                timing.stage: timing.seconds for timing in final_answer.timings
+            }
+            latency_timings["total"] = sum(timing.seconds for timing in final_answer.timings)
 
             audit_record = AuditRecord(
                 request_id=request_id,
@@ -397,7 +420,7 @@ class GuardedPipeline:
                 input_scan=ScanSummary(input_verdict.applied, input_verdict.blocked),
                 output_scan=ScanSummary(output_verdict.applied, output_verdict.blocked),
                 retrieved_flagged_chunk_ids=tuple(retrieved_flagged_chunk_ids),
-                chunk_ids=tuple(s.chunk.chunk_id for s in final_answer.context),
+                chunk_ids=tuple(item.chunk.chunk_id for item in final_answer.context),
                 input_tokens=final_answer.usage.input_tokens,
                 output_tokens=final_answer.usage.output_tokens,
                 cost_usd=final_answer.usage.cost_usd,
@@ -406,13 +429,20 @@ class GuardedPipeline:
                 refusal_reason=final_answer.refusal_reason,
                 answer_sha256=answer_sha256,
             )
-            audit_path = self.audit_writer.write(audit_record) if self.audit_writer else None
 
-            # Record metrics (don't let failures break requests)
+            audit_path = (
+                self.audit_writer.write(audit_record)
+                if self.audit_writer else None
+            )
+
             if self.metrics is not None:
                 try:
-                    # stages = latency_timings minus "total"
-                    stages = {k: v for k, v in latency_timings.items() if k != "total"}
+                    stages = {
+                        key: value
+                        for key, value in latency_timings.items()
+                        if key != "total"
+                    }
+
                     metric = RequestMetric(
                         request_id=request_id,
                         ts=ts,
@@ -432,18 +462,19 @@ class GuardedPipeline:
                     )
                     self.metrics.record(metric)
                 except Exception as exc:
-                    print(
-                        f"metrics record failed: {exc}",
-                        file=sys.stderr,
-                    )
+                    print(f"metrics record failed: {exc}", file=sys.stderr)
 
-            # Set final root span attributes
             root_span.set_attribute("rag.refusal", final_answer.refusal)
+
             if final_answer.refusal_reason is not None:
-                root_span.set_attribute("rag.refusal_reason", final_answer.refusal_reason)
+                root_span.set_attribute(
+                    "rag.refusal_reason", final_answer.refusal_reason
+                )
+
             set_usage_attributes(root_span, final_answer.usage)
             root_span.set_attribute(
-                "guardrails.retrieved_flagged_count", len(retrieved_flagged_chunk_ids)
+                "guardrails.retrieved_flagged_count",
+                len(retrieved_flagged_chunk_ids),
             )
 
             return GuardedResult(
@@ -459,25 +490,14 @@ class GuardedPipeline:
     def ask_stream(
         self, question: str, *, mode: RetrievalMode = RetrievalMode.HYBRID
     ) -> AsyncIterator[GuardedStreamEvent]:
-        """Stream answer with input scan before, output scan after streaming.
+        """Stream only the final answer after output guardrails have passed."""
 
-        Note: Streaming content is not scanned (it's already generated). Only
-        the final Answer text is scanned for PII/injection and redacted/blocked.
-        If the output verdict acts, a stderr warning is printed.
-
-        Args:
-            question: The user's question.
-            mode: Retrieval mode.
-
-        Yields:
-            GuardedStreamEvent with delta (text) or result (terminal).
-
-        Raises:
-            TypeError: If inner doesn't support streaming (e.g., AgenticPipeline).
-        """
-        if not hasattr(self.inner, "ask_stream") or isinstance(self.inner, AgenticPipeline):
+        if not hasattr(self.inner, "ask_stream") or isinstance(
+            self.inner, AgenticPipeline
+        ):
             raise TypeError(
-                "ask_stream not supported (agentic pipeline's critic gates the final answer)"
+                "ask_stream not supported "
+                "(agentic pipeline's critic gates the final answer)"
             )
 
         async def _stream() -> AsyncIterator[GuardedStreamEvent]:
@@ -486,7 +506,6 @@ class GuardedPipeline:
             query_sha256 = sha256_hex(question)
             raw_query = question if self.settings.guardrails.log_raw_query else None
 
-            # Start root span for the entire streaming operation
             with tracer().start_as_current_span("rag.request") as root_span:
                 root_span.set_attribute("rag.request_id", request_id)
                 root_span.set_attribute("rag.provider", self.provider)
@@ -497,31 +516,48 @@ class GuardedPipeline:
 
                 t_in_start = time.perf_counter()
 
-                # INPUT: Scan original question
+                # INPUT: Scan PII, injection, and secrets.
                 with tracer().start_as_current_span("guardrails.input") as input_span:
-                    input_detections = self.pii.scan(question) + self.injection.scan(question)
+                    input_detections = (
+                        self.pii.scan(question)
+                        + self.injection.scan(question)
+                        + self.secrets.scan(question)
+                    )
+
                     input_verdict = apply_policy(
                         self.policy, question, input_detections, direction="input"
                     )
 
                     input_redactions = sum(
-                        1 for a in input_verdict.applied if a.action.value == "redact"
+                        1 for item in input_verdict.applied
+                        if item.action.value == "redact"
                     )
-                    input_span.set_attribute("guardrails.detections", len(input_detections))
-                    input_span.set_attribute("guardrails.blocked", input_verdict.blocked)
-                    input_span.set_attribute("guardrails.redactions", input_redactions)
+
+                    input_span.set_attribute(
+                        "guardrails.detections", len(input_detections)
+                    )
+                    input_span.set_attribute(
+                        "guardrails.blocked", input_verdict.blocked
+                    )
+                    input_span.set_attribute(
+                        "guardrails.redactions", input_redactions
+                    )
 
                 elapsed_in = time.perf_counter() - t_in_start
 
-                # If input blocked, yield one terminal refusal event
+                # If input blocked, return a terminal refusal.
                 if input_verdict.blocked:
                     reason = RefusalReason.INPUT_PII
-                    for det in input_verdict.applied:
-                        if det.detection.detector == "injection":
+
+                    for item in input_verdict.applied:
+                        if item.detection.detector == "injection":
                             reason = RefusalReason.INPUT_INJECTION
                             break
 
-                    text = render_refusal(self.policy, reason, input_verdict.applied)
+                    text = render_refusal(
+                        self.policy, reason, input_verdict.applied
+                    )
+
                     answer = Answer(
                         text=text,
                         citations=[],
@@ -533,7 +569,6 @@ class GuardedPipeline:
                         refusal_reason=reason.value,
                     )
 
-                    # Write audit without answer/output
                     audit_record = AuditRecord(
                         request_id=request_id,
                         ts=ts,
@@ -547,23 +582,29 @@ class GuardedPipeline:
                         guardrails_enabled=True,
                         policy_version=self.policy.version,
                         ner=self.settings.guardrails.ner,
-                        input_scan=ScanSummary(input_verdict.applied, input_verdict.blocked),
+                        input_scan=ScanSummary(
+                            input_verdict.applied, input_verdict.blocked
+                        ),
                         output_scan=None,
                         retrieved_flagged_chunk_ids=(),
                         chunk_ids=(),
                         input_tokens=0,
                         output_tokens=0,
                         cost_usd=None,
-                        latency_s={"guardrails_in": elapsed_in, "total": elapsed_in},
+                        latency_s={
+                            "guardrails_in": elapsed_in,
+                            "total": elapsed_in,
+                        },
                         refusal=True,
                         refusal_reason=reason.value,
                         answer_sha256=None,
                     )
+
                     audit_path = (
-                        self.audit_writer.write(audit_record) if self.audit_writer else None
+                        self.audit_writer.write(audit_record)
+                        if self.audit_writer else None
                     )
 
-                    # Record metrics (don't let failures break requests)
                     if self.metrics is not None:
                         try:
                             metric = RequestMetric(
@@ -592,7 +633,9 @@ class GuardedPipeline:
 
                     root_span.set_attribute("rag.refusal", True)
                     root_span.set_attribute("rag.refusal_reason", reason.value)
-                    root_span.set_attribute("guardrails.retrieved_flagged_count", 0)
+                    root_span.set_attribute(
+                        "guardrails.retrieved_flagged_count", 0
+                    )
 
                     yield GuardedStreamEvent(
                         result=GuardedResult(
@@ -607,172 +650,233 @@ class GuardedPipeline:
                     )
                     return
 
-                # PIPELINE: Stream from inner on (possibly redacted) question
+                # PIPELINE: Buffer inner deltas. Never expose raw deltas.
                 t_out_start = time.perf_counter()
                 final_answer: Answer | None = None
-                async for event in cast(RAGPipeline, self.inner).ask_stream(
-                    input_verdict.text, mode=mode
-                ):
+
+                async for event in cast(
+                    RAGPipeline, self.inner
+                ).ask_stream(input_verdict.text, mode=mode):
+
                     if event.answer is not None:
-                        # Terminal event: process answer through output guardrails
                         final_answer = event.answer
 
-                        # RETRIEVED: Scan each context chunk for injection (audit-only)
-                        retrieved_flagged_chunk_ids: list[str] = []
-                        for scored in final_answer.context:
-                            injection_dets = self.injection.scan(scored.chunk.text)
-                            if injection_dets:
-                                _ = apply_policy(
-                                    self.policy,
-                                    scored.chunk.text,
-                                    injection_dets,
-                                    direction="retrieved",
-                                )
-                                retrieved_flagged_chunk_ids.append(scored.chunk.chunk_id)
+                if final_answer is None:
+                    return
 
-                        # OUTPUT: Scan answer text for PII
-                        with tracer().start_as_current_span("guardrails.output") as output_span:
-                            output_detections = self.pii.scan(final_answer.text)
-                            output_verdict = apply_policy(
-                                self.policy,
-                                final_answer.text,
-                                output_detections,
-                                direction="output",
-                            )
+                # RETRIEVED: Inspect retrieved content.
+                retrieved_flagged_chunk_ids: list[str] = []
 
-                            output_redactions = sum(
-                                1 for a in output_verdict.applied if a.action.value == "redact"
-                            )
-                            output_span.set_attribute(
-                                "guardrails.detections", len(output_detections)
-                            )
-                            output_span.set_attribute("guardrails.blocked", output_verdict.blocked)
-                            output_span.set_attribute("guardrails.redactions", output_redactions)
+                for scored in final_answer.context:
+                    chunk_text = scored.chunk.text
 
-                        elapsed_out = time.perf_counter() - t_out_start
+                    retrieved_detections = (
+                        self.injection.scan(chunk_text)
+                        + self.secrets.scan(chunk_text)
+                    )
 
-                        # Determine final answer after output policy
-                        if output_verdict.blocked:
-                            final_text = render_refusal(
-                                self.policy, RefusalReason.OUTPUT_PII, output_verdict.applied
-                            )
-                            refusal = True
-                            refusal_reason: str | None = RefusalReason.OUTPUT_PII.value
-                            final_citations: list[CitedChunk] = []
-                        else:
-                            final_text = output_verdict.text
-                            refusal = final_answer.refusal
-                            refusal_reason = (
-                                RefusalReason.OUT_OF_CORPUS.value if final_answer.refusal else None
-                            )
-                            final_citations = final_answer.citations
-
-                        # Build final answer
-                        processed_answer = dataclasses.replace(
-                            final_answer,
-                            text=final_text,
-                            refusal=refusal,
-                            refusal_reason=refusal_reason,
-                            citations=final_citations,
-                            timings=[
-                                *final_answer.timings,
-                                StageTiming("guardrails_in", elapsed_in),
-                                StageTiming("guardrails_out", elapsed_out),
-                            ],
+                    if retrieved_detections:
+                        apply_policy(
+                            self.policy,
+                            chunk_text,
+                            retrieved_detections,
+                            direction="retrieved",
+                        )
+                        retrieved_flagged_chunk_ids.append(
+                            scored.chunk.chunk_id
                         )
 
-                        # AUDIT: Write record
-                        answer_sha256 = (
-                            sha256_hex(processed_answer.text) if processed_answer.text else None
-                        )
+                # OUTPUT: Scan complete final answer before exposing any text.
+                with tracer().start_as_current_span(
+                    "guardrails.output"
+                ) as output_span:
+                    output_detections = (
+                        self.pii.scan(final_answer.text)
+                        + self.secrets.scan(final_answer.text)
+                    )
 
-                        latency_timings: dict[str, float] = {
-                            t.stage: t.seconds for t in processed_answer.timings
+                    output_verdict = apply_policy(
+                        self.policy,
+                        final_answer.text,
+                        output_detections,
+                        direction="output",
+                    )
+
+                    output_redactions = sum(
+                        1 for item in output_verdict.applied
+                        if item.action.value == "redact"
+                    )
+
+                    output_span.set_attribute(
+                        "guardrails.detections", len(output_detections)
+                    )
+                    output_span.set_attribute(
+                        "guardrails.blocked", output_verdict.blocked
+                    )
+                    output_span.set_attribute(
+                        "guardrails.redactions", output_redactions
+                    )
+
+                elapsed_out = time.perf_counter() - t_out_start
+
+                # Apply output policy.
+                if output_verdict.blocked:
+                    final_text = render_refusal(
+                        self.policy,
+                        RefusalReason.OUTPUT_PII,
+                        output_verdict.applied,
+                    )
+                    refusal = True
+                    refusal_reason: str | None = RefusalReason.OUTPUT_PII.value
+                    final_citations: list[CitedChunk] = []
+                else:
+                    final_text = output_verdict.text
+                    refusal = final_answer.refusal
+                    refusal_reason = (
+                        RefusalReason.OUT_OF_CORPUS.value
+                        if final_answer.refusal
+                        else None
+                    )
+                    final_citations = final_answer.citations
+
+                processed_answer = dataclasses.replace(
+                    final_answer,
+                    text=final_text,
+                    refusal=refusal,
+                    refusal_reason=refusal_reason,
+                    citations=final_citations,
+                    timings=[
+                        *final_answer.timings,
+                        StageTiming("guardrails_in", elapsed_in),
+                        StageTiming("guardrails_out", elapsed_out),
+                    ],
+                )
+
+                # AUDIT.
+                answer_sha256 = (
+                    sha256_hex(processed_answer.text)
+                    if processed_answer.text
+                    else None
+                )
+
+                latency_timings: dict[str, float] = {
+                    timing.stage: timing.seconds
+                    for timing in processed_answer.timings
+                }
+                latency_timings["total"] = sum(
+                    timing.seconds for timing in processed_answer.timings
+                )
+
+                audit_record = AuditRecord(
+                    request_id=request_id,
+                    ts=ts,
+                    query_sha256=query_sha256,
+                    raw_query=raw_query,
+                    provider=self.provider,
+                    model=self.model,
+                    pipeline="vanilla",
+                    mode=mode.value,
+                    rerank=self.inner.settings.rerank.mode,
+                    guardrails_enabled=True,
+                    policy_version=self.policy.version,
+                    ner=self.settings.guardrails.ner,
+                    input_scan=ScanSummary(
+                        input_verdict.applied, input_verdict.blocked
+                    ),
+                    output_scan=ScanSummary(
+                        output_verdict.applied, output_verdict.blocked
+                    ),
+                    retrieved_flagged_chunk_ids=tuple(
+                        retrieved_flagged_chunk_ids
+                    ),
+                    chunk_ids=tuple(
+                        item.chunk.chunk_id
+                        for item in processed_answer.context
+                    ),
+                    input_tokens=processed_answer.usage.input_tokens,
+                    output_tokens=processed_answer.usage.output_tokens,
+                    cost_usd=processed_answer.usage.cost_usd,
+                    latency_s=latency_timings,
+                    refusal=processed_answer.refusal,
+                    refusal_reason=processed_answer.refusal_reason,
+                    answer_sha256=answer_sha256,
+                )
+
+                audit_path = (
+                    self.audit_writer.write(audit_record)
+                    if self.audit_writer else None
+                )
+
+                if self.metrics is not None:
+                    try:
+                        stages = {
+                            key: value
+                            for key, value in latency_timings.items()
+                            if key != "total"
                         }
-                        latency_timings["total"] = sum(t.seconds for t in processed_answer.timings)
 
-                        audit_record = AuditRecord(
+                        metric = RequestMetric(
                             request_id=request_id,
                             ts=ts,
-                            query_sha256=query_sha256,
-                            raw_query=raw_query,
+                            source=self.source,
                             provider=self.provider,
                             model=self.model,
                             pipeline="vanilla",
                             mode=mode.value,
                             rerank=self.inner.settings.rerank.mode,
-                            guardrails_enabled=True,
-                            policy_version=self.policy.version,
-                            ner=self.settings.guardrails.ner,
-                            input_scan=ScanSummary(input_verdict.applied, input_verdict.blocked),
-                            output_scan=ScanSummary(output_verdict.applied, output_verdict.blocked),
-                            retrieved_flagged_chunk_ids=tuple(retrieved_flagged_chunk_ids),
-                            chunk_ids=tuple(s.chunk.chunk_id for s in processed_answer.context),
                             input_tokens=processed_answer.usage.input_tokens,
                             output_tokens=processed_answer.usage.output_tokens,
                             cost_usd=processed_answer.usage.cost_usd,
-                            latency_s=latency_timings,
+                            latency_s=latency_timings["total"],
+                            stages=stages,
                             refusal=processed_answer.refusal,
                             refusal_reason=processed_answer.refusal_reason,
-                            answer_sha256=answer_sha256,
                         )
-                        audit_path = (
-                            self.audit_writer.write(audit_record) if self.audit_writer else None
-                        )
-
-                        # Record metrics (don't let failures break requests)
-                        if self.metrics is not None:
-                            try:
-                                # stages = latency_timings minus "total"
-                                stages = {k: v for k, v in latency_timings.items() if k != "total"}
-                                metric = RequestMetric(
-                                    request_id=request_id,
-                                    ts=ts,
-                                    source=self.source,
-                                    provider=self.provider,
-                                    model=self.model,
-                                    pipeline="vanilla",
-                                    mode=mode.value,
-                                    rerank=self.inner.settings.rerank.mode,
-                                    input_tokens=processed_answer.usage.input_tokens,
-                                    output_tokens=processed_answer.usage.output_tokens,
-                                    cost_usd=processed_answer.usage.cost_usd,
-                                    latency_s=latency_timings["total"],
-                                    stages=stages,
-                                    refusal=processed_answer.refusal,
-                                    refusal_reason=processed_answer.refusal_reason,
-                                )
-                                self.metrics.record(metric)
-                            except Exception as exc:
-                                print(
-                                    f"metrics record failed: {exc}",
-                                    file=sys.stderr,
-                                )
-
-                        # Set final root span attributes
-                        root_span.set_attribute("rag.refusal", processed_answer.refusal)
-                        if processed_answer.refusal_reason is not None:
-                            root_span.set_attribute(
-                                "rag.refusal_reason", processed_answer.refusal_reason
-                            )
-                        set_usage_attributes(root_span, processed_answer.usage)
-                        root_span.set_attribute(
-                            "guardrails.retrieved_flagged_count", len(retrieved_flagged_chunk_ids)
+                        self.metrics.record(metric)
+                    except Exception as exc:
+                        print(
+                            f"metrics record failed: {exc}",
+                            file=sys.stderr,
                         )
 
-                        yield GuardedStreamEvent(
-                            result=GuardedResult(
-                                answer=processed_answer,
-                                agent=None,
-                                request_id=request_id,
-                                input_verdict=input_verdict,
-                                output_verdict=output_verdict,
-                                retrieved_flagged_chunk_ids=tuple(retrieved_flagged_chunk_ids),
-                                audit_path=audit_path,
-                            )
-                        )
-                    else:
-                        # Pass-through delta events
-                        yield GuardedStreamEvent(delta=event.delta)
+                root_span.set_attribute(
+                    "rag.refusal", processed_answer.refusal
+                )
+
+                if processed_answer.refusal_reason is not None:
+                    root_span.set_attribute(
+                        "rag.refusal_reason",
+                        processed_answer.refusal_reason,
+                    )
+
+                set_usage_attributes(root_span, processed_answer.usage)
+
+                root_span.set_attribute(
+                    "guardrails.retrieved_flagged_count",
+                    len(retrieved_flagged_chunk_ids),
+                )
+
+                # Emit only the security-processed answer.
+                # Never emit the original inner stream deltas.
+                if processed_answer.text:
+                    yield GuardedStreamEvent(
+                        delta=processed_answer.text
+                    )
+
+                yield GuardedStreamEvent(
+                    result=GuardedResult(
+                        answer=processed_answer,
+                        agent=None,
+                        request_id=request_id,
+                        input_verdict=input_verdict,
+                        output_verdict=output_verdict,
+                        retrieved_flagged_chunk_ids=tuple(
+                            retrieved_flagged_chunk_ids
+                        ),
+                        audit_path=audit_path,
+                    )
+                )
 
         return _stream()
+
+

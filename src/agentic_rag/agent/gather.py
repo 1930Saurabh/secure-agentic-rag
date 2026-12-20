@@ -101,6 +101,11 @@ async def gather(
         # SubQueryResult carries the full post-rerank list (pre-merge), per the
         # state.py contract — traces inspect per-sub-query retrieval quality here
         sub_results.append(SubQueryResult(query=query, chunks=tuple(reranked)))
+        print(
+        f"\n[GATHER DEBUG] Query: {query}"
+        f"\n[GATHER DEBUG] Retrieved chunks: "
+        f"{[item.chunk.chunk_id for item in reranked]}"
+        )
 
         # Walk reranked chunks in order, respecting per-query budget
         running_cost = 0
@@ -139,5 +144,11 @@ async def gather(
 
     # Build final context from merged chunks
     context = build_context(merged_chunks, max_tokens=max_context_tokens, count_tokens=count_tokens)
-
+    print("[CONTEXT DEBUG] Included:", [x.chunk.chunk_id for x in context.chunks])
+    print("[CONTEXT DEBUG] Tokens:", context.token_count)
+    print(
+        f"\n[GATHER DEBUG] Final merged chunks: "
+        f"{[item.chunk.chunk_id for item in merged_chunks]}"
+    )
     return GatherResult(sub_results=tuple(sub_results), context=context, usage=accumulated_usage)
+
