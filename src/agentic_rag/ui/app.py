@@ -480,7 +480,9 @@ st.divider()
 # SHARED COMPONENTS
 # =========================================================
 
-def render_retrieved_sources(sources: list[dict], citations: list[dict] | None = None):
+def render_retrieved_sources(
+    sources: list[dict], citations: list[dict] | None = None
+):
     """Show every chunk sent to the answer model, not only cited chunks."""
     if not sources:
         st.caption("No retrieved context was returned by the API.")
@@ -499,7 +501,9 @@ def render_retrieved_sources(sources: list[dict], citations: list[dict] | None =
     for source in sources:
         chunk_id = source.get("chunk_id", "N/A")
         is_cited = chunk_id in cited_ids
-        heading = source.get("heading") or source.get("section_id") or "Retrieved chunk"
+        heading = (
+            source.get("heading") or source.get("section_id") or "Retrieved chunk"
+        )
         page = source.get("page_start")
         page_label = page + 1 if isinstance(page, int) else "N/A"
         score = source.get("score")
