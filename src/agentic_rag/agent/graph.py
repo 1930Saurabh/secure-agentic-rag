@@ -35,7 +35,6 @@ from agentic_rag.agent.state import (
     AgentAnswer,
     AgentState,
     CriticVerdict,
-    Critique,
     TraceEvent,
     initial_state,
 )
