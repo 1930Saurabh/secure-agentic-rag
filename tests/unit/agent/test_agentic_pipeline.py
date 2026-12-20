@@ -176,11 +176,14 @@ async def test_revision_cap_finalizes_with_caveat() -> None:
     assert result.answer.text == "Draft two [1]."
 
 
-async def test_refusal_skips_critic() -> None:
-    """A refusal draft finalizes without a critic LLM call."""
+async def test_refusal_is_reviewed_by_critic() -> None:
+    """A correct refusal is still reviewed by the critic and can pass."""
     plan_reply = '{"classification": "direct"}'
     refusal_reply = "[NO_ANSWER] The excerpts do not state the password length."
-    llm = PlaybackLLM.from_completions([completion(plan_reply), completion(refusal_reply)])
+    critic_pass = '{"verdict": "pass"}'
+    llm = PlaybackLLM.from_completions(
+        [completion(plan_reply), completion(refusal_reply), completion(critic_pass)]
+    )
 
     question = "What password length does AC-2 require?"
     chunk = make_chunk("c-ac2", "AC-2 manages accounts.")
@@ -192,10 +195,11 @@ async def test_refusal_skips_critic() -> None:
     assert result.answer.refusal is True
     assert result.revisions == 0
     assert result.caveat is False
-    # Only planner + synthesize consumed a playback slot; critic was skipped
     assert llm.remaining == 0
     critic_events = [e for e in result.trace if e.node == "critic"]
-    assert critic_events[0].payload == {"skipped": "refusal draft"}
+    assert len(critic_events) == 1
+    assert "skipped" not in critic_events[0].payload
+    assert result.critiques[0].verdict == CriticVerdict.PASS
 
 
 async def test_invalid_citation_marker_stripped() -> None:
