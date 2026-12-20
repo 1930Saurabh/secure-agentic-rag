@@ -30,6 +30,19 @@ class CitationOut(BaseModel):
     page_start: int
 
 
+class RetrievedSourceOut(BaseModel):
+    """One chunk included in the exact context sent to the answer model."""
+
+    rank: int
+    chunk_id: str
+    doc_id: str
+    section_id: str
+    heading: str
+    page_start: int
+    text: str
+    score: float
+
+
 class UsageOut(BaseModel):
     """Token usage and cost."""
 
@@ -65,6 +78,7 @@ class AskResponse(BaseModel):
     refusal: bool
     refusal_reason: str | None
     citations: list[CitationOut]
+    retrieved_sources: list[RetrievedSourceOut] = Field(default_factory=list)
     invalid_citations: list[int]
     usage: UsageOut
     timings: dict[str, float]
