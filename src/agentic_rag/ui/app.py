@@ -1024,13 +1024,287 @@ elif st.session_state.page == "Technical Analysis":
     st.markdown("### Technology stack")
 
     technologies = [
-        ("Frontend", "Streamlit"),
-        ("API", "FastAPI"),
-        ("Authentication", "Bearer token"),
-        ("Orchestration", "LangGraph agentic pipeline"),
-        ("Retrieval", "BM25, dense and hybrid retrieval"),
-        ("Reranking", "No-op, LLM and cross-encoder"),
-        ("LLM providers", "Groq, OpenAI, Anthropic, Google and Ollama"),
-        ("Validation", "Pydantic"),
-        ("Metrics", "SQLite request ledger"),
+    ("Frontend", "Streamlit"),
+    ("API", "FastAPI"),
+    ("Authentication", "Bearer token"),
+    ("Orchestration", "LangGraph agentic pipeline"),
+    ("Retrieval", "BM25, dense and hybrid retrieval"),
+    ("Reranking", "No-op, LLM and cross-encoder"),
+    ("LLM providers", "Groq, OpenAI, Anthropic, Google and Ollama"),
+    ("Validation", "Pydantic"),
+    ("Metrics", "SQLite request ledger"),
     ]
+
+    # Technology stack
+    st.markdown("#### Core technologies")
+
+    tech_cols = st.columns(3)
+
+    for index, (category, technology) in enumerate(technologies):
+        with tech_cols[index % 3]:
+            with st.container(border=True):
+                st.caption(category)
+                st.markdown(f"**{technology}**")
+
+    st.divider()
+
+    # =====================================================
+    # USAGE AND PERFORMANCE ANALYTICS
+    # =====================================================
+
+    st.markdown("### Usage & Performance Analytics")
+    st.caption(
+        "Live statistics collected from the application's SQLite metrics ledger."
+    )
+
+    try:
+        stats_data = api_get(
+            "/stats",
+            by="pipeline",
+            stages=True,
+        )
+
+        pipeline_rows = stats_data.get("summary") or []
+        stage_rows = stats_data.get("stages") or []
+
+        if not pipeline_rows:
+            st.info(
+                "No metrics have been recorded yet. "
+                "Run a few queries to populate the analytics dashboard."
+            )
+
+        else:
+            # Aggregate totals across pipeline groups
+            total_requests = sum(
+                row.get("requests", 0) for row in pipeline_rows
+            )
+            total_errors = sum(
+                row.get("errors", 0) for row in pipeline_rows
+            )
+            total_refusals = sum(
+                row.get("refusals", 0) for row in pipeline_rows
+            )
+            total_input_tokens = sum(
+                row.get("input_tokens", 0) for row in pipeline_rows
+            )
+            total_output_tokens = sum(
+                row.get("output_tokens", 0) for row in pipeline_rows
+            )
+
+            total_tokens = total_input_tokens + total_output_tokens
+
+            available_costs = [
+                row["cost_usd"]
+                for row in pipeline_rows
+                if row.get("cost_usd") is not None
+            ]
+
+            total_cost = (
+                sum(available_costs)
+                if available_costs
+                else None
+            )
+
+            successful_requests = total_requests - total_errors
+
+            # -------------------------------------------------
+            # Request overview
+            # -------------------------------------------------
+
+            st.markdown("#### Request overview")
+
+            col1, col2, col3, col4 = st.columns(4)
+
+            col1.metric(
+                "Total Requests",
+                f"{total_requests:,}",
+            )
+
+            col2.metric(
+                "Successful Requests",
+                f"{successful_requests:,}",
+            )
+
+            col3.metric(
+                "Errors",
+                f"{total_errors:,}",
+            )
+
+            col4.metric(
+                "Refusals",
+                f"{total_refusals:,}",
+            )
+
+            # -------------------------------------------------
+            # Token usage
+            # -------------------------------------------------
+
+            st.markdown("#### Token consumption")
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric(
+                "Input Tokens",
+                f"{total_input_tokens:,}",
+            )
+
+            col2.metric(
+                "Output Tokens",
+                f"{total_output_tokens:,}",
+            )
+
+            col3.metric(
+                "Total Tokens",
+                f"{total_tokens:,}",
+            )
+
+            token_chart_data = {
+                "Token Type": ["Input", "Output"],
+                "Tokens": [
+                    total_input_tokens,
+                    total_output_tokens,
+                ],
+            }
+
+            st.bar_chart(
+                token_chart_data,
+                x="Token Type",
+                y="Tokens",
+                use_container_width=True,
+            )
+
+            # -------------------------------------------------
+            # Cost
+            # -------------------------------------------------
+
+            st.markdown("#### Estimated API cost")
+
+            if total_cost is not None:
+                st.metric(
+                    "Total Recorded Cost",
+                    f"${total_cost:.6f}",
+                )
+            else:
+                st.info(
+                    "Cost information is unavailable for the recorded requests."
+                )
+
+            st.divider()
+
+            # -------------------------------------------------
+            # Pipeline analytics
+            # -------------------------------------------------
+
+            st.markdown("#### Pipeline analytics")
+
+            pipeline_table = []
+
+            for row in pipeline_rows:
+                pipeline_table.append(
+                    {
+                        "Pipeline": row.get("group", "Unknown"),
+                        "Requests": row.get("requests", 0),
+                        "Errors": row.get("errors", 0),
+                        "Refusals": row.get("refusals", 0),
+                        "Input Tokens": row.get("input_tokens", 0),
+                        "Output Tokens": row.get("output_tokens", 0),
+                        "P50 Latency (s)": round(
+                            row.get("latency_p50", 0), 3
+                        ),
+                        "P95 Latency (s)": round(
+                            row.get("latency_p95", 0), 3
+                        ),
+                    }
+                )
+
+            st.dataframe(
+                pipeline_table,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            # -------------------------------------------------
+            # Stage performance
+            # -------------------------------------------------
+
+            st.markdown("#### Pipeline stage performance")
+
+            if stage_rows:
+                stage_table = [
+                    {
+                        "Stage": row.get("stage", "Unknown"),
+                        "Samples": row.get("count", 0),
+                        "P50 Latency (s)": round(
+                            row.get("p50", 0), 3
+                        ),
+                        "P95 Latency (s)": round(
+                            row.get("p95", 0), 3
+                        ),
+                    }
+                    for row in stage_rows
+                ]
+
+                st.dataframe(
+                    stage_table,
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                st.bar_chart(
+                    {
+                        row["Stage"]: row["P50 Latency (s)"]
+                        for row in stage_table
+                    }
+                )
+
+            else:
+                st.info("No pipeline stage timing data available.")
+
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            st.info(
+                "Metrics are currently unavailable. "
+                "The metrics store may be disabled or no requests "
+                "have been recorded yet."
+            )
+        else:
+            render_error(exc)
+
+    except httpx.HTTPError as exc:
+        st.error(
+            f"Could not connect to the metrics API: {exc}"
+        )
+
+    except Exception as exc:
+        st.error(
+            f"Unable to render analytics dashboard: {exc}"
+        )
+
+    st.divider()
+
+    # =====================================================
+    # OBSERVABILITY INFORMATION
+    # =====================================================
+
+    st.markdown("### Observability")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.markdown("**Request monitoring**")
+        st.write("- Request-level metrics")
+        st.write("- Token consumption tracking")
+        st.write("- API latency measurement")
+        st.write("- Error and refusal tracking")
+
+    with col2:
+        st.markdown("**Tracing and storage**")
+        st.write("- OpenTelemetry instrumentation")
+        st.write("- SQLite metrics ledger")
+        st.write("- Pipeline stage timing")
+        st.write("- Provider-level usage tracking")
+
+    st.caption(
+        "Metrics reflect recorded application requests. "
+        "They are not estimates of unrecorded activity."
+    )
