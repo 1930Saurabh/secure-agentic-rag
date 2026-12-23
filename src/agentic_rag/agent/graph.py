@@ -35,7 +35,6 @@ from agentic_rag.agent.state import (
     AgentAnswer,
     AgentState,
     CriticVerdict,
-    Critique,
     TraceEvent,
     initial_state,
 )
@@ -116,8 +115,8 @@ class AgenticPipeline:
     returned ``AgentAnswer.answer`` is a vanilla ``Answer`` so CLI and eval
     consumers reuse their existing rendering paths.
 
-    A refusal draft skips the critic (refusals are handled by refusal
-    correctness counts per ADR-006, not by revision). ``caveat`` is set when
+    The critic also reviews refusal drafts so a blanket refusal cannot bypass
+    completeness checks when retrieved evidence supports part of the question. ``caveat`` is set when
     the loop finalized while the last critique still said revise.
     """
 
@@ -253,13 +252,6 @@ class AgenticPipeline:
             }
 
         async def critic_node(state: AgentState) -> dict[str, object]:
-            if state["draft_refusal"]:
-                with tracer().start_as_current_span("agent.critic") as critic_span:
-                    critic_span.set_attribute("agent.skipped", True)
-
-                critique = Critique(verdict=CriticVerdict.PASS)
-                event = TraceEvent(node="critic", seconds=0.0, payload={"skipped": "refusal draft"})
-                return {"critique": critique, "critiques": (critique,), "trace": (event,)}
             context = state["context"]
             if context is None:  # pragma: no cover - retrieve always precedes critic
                 raise RuntimeError("critic node ran before retrieve")

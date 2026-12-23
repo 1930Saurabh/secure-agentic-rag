@@ -11,6 +11,7 @@ class AskRequest(BaseModel):
     """POST /ask request body."""
 
     question: str = Field(..., min_length=1, max_length=4000)
+    document_id: str | None = Field(default=None, min_length=1, max_length=64)
     provider: str | None = None
     mode: Literal["bm25", "dense", "hybrid"] = "hybrid"
     rerank: Literal["none", "llm", "cross-encoder"] | None = None
@@ -27,6 +28,19 @@ class CitationOut(BaseModel):
     section_id: str
     heading: str
     page_start: int
+
+
+class RetrievedSourceOut(BaseModel):
+    """One chunk included in the exact context sent to the answer model."""
+
+    rank: int
+    chunk_id: str
+    doc_id: str
+    section_id: str
+    heading: str
+    page_start: int
+    text: str
+    score: float
 
 
 class UsageOut(BaseModel):
@@ -64,6 +78,7 @@ class AskResponse(BaseModel):
     refusal: bool
     refusal_reason: str | None
     citations: list[CitationOut]
+    retrieved_sources: list[RetrievedSourceOut] = Field(default_factory=list)
     invalid_citations: list[int]
     usage: UsageOut
     timings: dict[str, float]
@@ -79,9 +94,11 @@ class SearchResult(BaseModel):
     score: float
     chunk_id: str
     doc_id: str
+    filename: str | None = None
     section_id: str
     heading: str
     page_start: int
+    page_number: int
     text: str
 
 

@@ -24,7 +24,6 @@ from agentic_rag.retrieval.bm25 import BM25Index
 from agentic_rag.retrieval.dense import DenseManifest
 from agentic_rag.retrieval.embed import doc_prefix
 
-
 MAX_PDF_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 500
 

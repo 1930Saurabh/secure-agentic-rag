@@ -97,7 +97,7 @@ async def critique_draft(
     model: str | None = None,
     max_tokens: int = 1024,
     prompt_version: int | None = None,
-    max_parse_retries: int = 2,
+    max_parse_retries: int = 1,
 ) -> CritiqueResult:
     """Critique a draft answer for revision guidance.
 

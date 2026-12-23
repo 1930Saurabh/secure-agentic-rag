@@ -37,7 +37,7 @@ class OpenAISettings(BaseModel):
 
 
 class GroqSettings(BaseModel):
-    model: str = "openai/gpt-oss-20b"
+    model: str = "openai/gpt-oss-120b"
 
 
 class GoogleSettings(BaseModel):
@@ -95,13 +95,13 @@ class AgentSettings(BaseModel):
     caps planner decomposition. Prompt version pins mirror ``JudgeSettings`` so
     benchmark rows stay attributable to exact prompt text."""
 
-    max_revisions: int = 2
+    max_revisions: int = 1
     max_sub_queries: int = 4
     planner_prompt_version: int | None = None
     critic_prompt_version: int | None = None
     synthesis_prompt_version: int | None = None
     planner_max_tokens: int = 512
-    critic_max_tokens: int = 1024
+    critic_max_tokens: int = 512
 
 
 class GuardrailsSettings(BaseModel):
